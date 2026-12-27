@@ -14,7 +14,11 @@ internal attribute name into the help text.
 This is also the only layer that talks to a human mid-command: ``add`` numbers the candidates
 of an ambiguous query and asks which one. The prompt is offered only when both streams are a
 terminal — with input redirected, from cron, or in a pipeline there is nobody to answer, and
-the ambiguity is refused with the list exactly as before. Nothing below the CLI ever prompts.
+the ambiguity is refused with the list. ``resolve`` and ``rm`` ask in the same way. Nothing
+below the CLI ever prompts.
+
+A query that cannot be settled is an answer to whoever typed it, not an event of the archive:
+it is printed as a plain ``error:`` line on stderr and is not a log record.
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ from co_docs_watcher.config import Config, load_config
 from co_docs_watcher.cvm.cache import RegistryCache
 from co_docs_watcher.cvm.registry import Registry, RegistryRecord
 from co_docs_watcher.cvm.search import MatchKind, SearchResult
-from co_docs_watcher.cvm.ticker import PrefixSource, company_prefix
+from co_docs_watcher.cvm.ticker import PrefixSource, company_prefix, ticker_root
 from co_docs_watcher.errors import (
     AmbiguousQueryError,
     CaptchaRequiredError,
@@ -56,21 +60,63 @@ from co_docs_watcher.scope.models import WatchedCompany
 from co_docs_watcher.scope.resolver import Chooser, describe, resolve
 from co_docs_watcher.scope.store import WatchList
 from co_docs_watcher.summary import summary_lines
-from co_docs_watcher.text import normalize_cvm_code, normalize_key
+from co_docs_watcher.text import CVM_CODE_RULE, normalize_cvm_code, normalize_key
 
 __all__ = ["build_parser", "main"]
 
 logger = logging.getLogger(__name__)
 
-#: The typed query flags of ``add`` and ``resolve``, and the match stages each one accepts.
-#: A value found by a different stage than the flag named is a wrong company that happens to
-#: exist, which is the worst kind of success.
+#: The typed query flags of ``add`` and ``resolve``, and the match stages each one searches.
+#: The bare query is the ordinary spelling; a flag forces one method and consults no other.
 _QUERY_FLAGS: tuple[tuple[str, tuple[MatchKind, ...]], ...] = (
     ("ticker", (MatchKind.TICKER,)),
     ("cvm_code", (MatchKind.CVM_CODE,)),
     ("cnpj", (MatchKind.CNPJ,)),
     ("name", (MatchKind.LEGAL_NAME, MatchKind.PREVIOUS_LEGAL_NAME)),
 )
+
+
+#: The commands as the help lists them: by how often they are typed, one line each.
+_COMMAND_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "Everyday",
+        (
+            ("run", "one complete pass (--monitor: the narrower, frequent one)"),
+            ("status", "what the archive holds, and what it still owes"),
+            ("list", "show the watch list"),
+            ("add", "watch a company"),
+            ("rm", "stop watching a company"),
+        ),
+    ),
+    (
+        "Setup and maintenance",
+        (
+            ("doctor", "check config, roots, timezone, source"),
+            ("resolve", "show what `add` would write, without writing"),
+            ("reconcile", "repair what an interrupted run left"),
+            ("purge", "delete what aged out of the window"),
+        ),
+    ),
+)
+
+_COMMAND_HELP = {name: text for _, commands in _COMMAND_GROUPS for name, text in commands}
+
+_EXAMPLES = """\
+Examples:
+  co-docs-watcher add PETR4
+  co-docs-watcher add "banco do brasil"
+  co-docs-watcher rm PETR
+
+`COMMAND --help` describes one command. Full reference: USAGE.md
+"""
+
+_QUERY_EXAMPLES = """\
+Examples:
+  co-docs-watcher {command} PETR4
+  co-docs-watcher {command} 33.000.167/0001-01
+  co-docs-watcher {command} "banco do brasil"
+  co-docs-watcher {command} --name vale
+"""
 
 
 class _Cancelled(Exception):
@@ -85,7 +131,12 @@ class _Cancelled(Exception):
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse, dispatch, and map whatever went wrong to the documented exit code."""
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        parser.error(_unexpected_arguments(args, extra))
+    if args.command is None:
+        parser.print_help(sys.stderr)
+        return int(ExitCode.INVALID_CONFIG)
     try:
         config = load_config(args.config)
     except ConfigError as error:
@@ -101,45 +152,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     try:
         return int(args.handler(config, args))
-    except AmbiguousQueryError as error:
-        logger.error("%s", error)
-        for candidate in error.candidates:
-            print(f"  {candidate}", file=sys.stderr)
+    except CompanyError as error:
+        print(f"error: {error}", file=sys.stderr)
+        if isinstance(error, AmbiguousQueryError):
+            for candidate in error.candidates:
+                print(f"  {candidate}", file=sys.stderr)
         return int(exit_code_for(error))
     except WatcherError as error:
         logger.log(error.severity, "%s", error)
         return int(exit_code_for(error))
 
 
+def _unexpected_arguments(args: argparse.Namespace, extra: Sequence[str]) -> str:
+    """Say what to do about leftover words, which are nearly always an unquoted name."""
+    if "query" not in args or any(word.startswith("-") for word in extra):
+        return f"unrecognized arguments: {' '.join(extra)}"
+    first, _ = _typed_query(args)
+    name = " ".join([first, *extra])
+    return f'one company at a time; quote a name with spaces: {args.command} "{name}"'
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="co-docs-watcher",
-        description="Reading queue for documents published on RAD/CVM by watched companies.",
+        usage="%(prog)s [-h] [--version] [--config PATH] COMMAND ...",
+        description=_overview(),
+        epilog=_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=__version__)
     _config_flag(parser, default=None)
-    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-
-    doctor = _command(commands, "doctor", _cmd_doctor, "check config, roots, timezone, source")
-    del doctor
-
-    add = _command(commands, "add", _cmd_add, "resolve a company and add it to the watch list")
-    _query_arguments(add)
-
-    listing = _command(commands, "list", _cmd_list, "show the watch list")
-    listing.add_argument(
-        "query", nargs="?", metavar="QUERY", help="narrow by prefix, CVM code, or name"
+    # The overview already lists the commands, grouped; argparse can only list them flat.
+    commands = parser.add_subparsers(
+        dest="command", prog=parser.prog, metavar="COMMAND", help=argparse.SUPPRESS
     )
 
-    rm = _command(commands, "rm", _cmd_rm, "remove a company from the watch list")
-    rm.add_argument("query", metavar="QUERY", help="prefix, CVM code, or part of the name")
-
-    resolve_ = _command(
-        commands, "resolve", _cmd_resolve, "show what `add` would write, without writing"
-    )
-    _query_arguments(resolve_)
-
-    run = _command(commands, "run", _cmd_run, "one complete pass: the canonical mode")
+    run = _command(commands, "run", _cmd_run)
     # A profile, never a number: the cron line carries which profile sweeps, and retuning a
     # window is a configuration edit, not a crontab edit.
     run.add_argument(
@@ -147,14 +195,46 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="sweep the narrow discovery.monitor_days window instead of discovery.days",
     )
-    _command(commands, "reconcile", _cmd_reconcile, "repair what an interrupted run left")
-    _command(commands, "purge", _cmd_purge, "delete what aged out of the window")
-    _command(commands, "status", _cmd_status, "what the archive holds, without touching it")
+    _command(commands, "status", _cmd_status)
+
+    listing = _command(commands, "list", _cmd_list)
+    listing.add_argument(
+        "query",
+        nargs="?",
+        metavar="QUERY",
+        help="narrow by prefix, ticker, CVM code, or part of the name",
+    )
+
+    _query_arguments(_command(commands, "add", _cmd_add))
+
+    rm = _command(commands, "rm", _cmd_rm)
+    rm.add_argument(
+        "query", metavar="QUERY", help="prefix, ticker, CVM code, or part of the name"
+    )
+
+    _command(commands, "doctor", _cmd_doctor)
+    _query_arguments(_command(commands, "resolve", _cmd_resolve))
+    _command(commands, "reconcile", _cmd_reconcile)
+    _command(commands, "purge", _cmd_purge)
     return parser
 
 
-def _command(commands, name: str, handler, help_text: str) -> argparse.ArgumentParser:
-    subparser = commands.add_parser(name, help=help_text, description=help_text)
+def _overview() -> str:
+    """The description of the program and its commands, grouped by how often they are typed."""
+    width = max(map(len, _COMMAND_HELP))
+    lines = ["Reading queue for documents published on RAD/CVM by watched companies."]
+    for title, commands in _COMMAND_GROUPS:
+        lines += ["", f"{title}:"]
+        lines += [f"  {name:<{width}}  {text}" for name, text in commands]
+    return "\n".join(lines)
+
+
+def _command(commands, name: str, handler) -> argparse.ArgumentParser:
+    subparser = commands.add_parser(
+        name,
+        description=_COMMAND_HELP[name],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     # SUPPRESS keeps a trailing `--config` from erasing one given before the subcommand.
     _config_flag(subparser, default=argparse.SUPPRESS)
     subparser.set_defaults(handler=handler)
@@ -172,7 +252,13 @@ def _config_flag(parser: argparse.ArgumentParser, *, default: object) -> None:
 
 
 def _query_arguments(parser: argparse.ArgumentParser) -> None:
-    """One query, spelled either as a bare positional or as a typed flag."""
+    """One query: a bare positional tried every way, or a flag forcing a single method."""
+    command = parser.prog.split()[-1]
+    parser.usage = (
+        "%(prog)s [-h] [--config PATH]\n"
+        "       (QUERY | --ticker TICKER | --cvm-code CODE | --cnpj CNPJ | --name TEXT)"
+    )
+    parser.epilog = _QUERY_EXAMPLES.format(command=command)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
         "query",
@@ -180,10 +266,12 @@ def _query_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="QUERY",
         help="ticker, CNPJ, CVM code, or part of a legal name",
     )
-    group.add_argument("--ticker", metavar="TICKER", help="a trading code or its root")
-    group.add_argument("--cvm-code", metavar="CODE", help="the numeric CVM code")
-    group.add_argument("--cnpj", metavar="CNPJ", help="the CNPJ, punctuated or not")
-    group.add_argument("--name", metavar="TEXT", help="part of the legal name, current or previous")
+    group.add_argument("--ticker", metavar="TICKER", help="search tickers only")
+    group.add_argument("--cvm-code", metavar="CODE", help="search CVM codes only")
+    group.add_argument("--cnpj", metavar="CNPJ", help="search CNPJs only")
+    group.add_argument(
+        "--name", metavar="TEXT", help="search legal names only, current and previous"
+    )
 
 
 # --- Subcommand handlers. Each returns the exit code; errors travel as exceptions. ---
@@ -376,22 +464,33 @@ def _cmd_add(config: Config, args: argparse.Namespace) -> ExitCode:
 
 
 def _cmd_resolve(config: Config, args: argparse.Namespace) -> ExitCode:
-    entry = _resolve_query(config, args)
+    try:
+        entry = _resolve_query(config, args, choose=_ask_which_company)
+    except _Cancelled:
+        print("cancelled")
+        return ExitCode.CLEAN
     for key, value in entry.to_mapping().items():
         print(f"{key}: {value}")
     return ExitCode.CLEAN
 
 
 def _cmd_list(config: Config, args: argparse.Namespace) -> ExitCode:
-    companies = WatchList.load(config.watch_list_path).companies
+    watched = WatchList.load(config.watch_list_path).companies
+    if not watched:
+        print(_EMPTY_WATCH_LIST)
+        return ExitCode.CLEAN
+    companies = watched
     if args.query:
-        companies = tuple(_watch_list_matches(companies, args.query))
+        companies, _ = _watch_list_matches(watched, args.query)
     if not companies:
-        print("the watch list is empty" if not args.query else "nothing matches")
+        print(f"nothing in the watch list matches {args.query!r} ({len(watched)} watched)")
         return ExitCode.CLEAN
     for line in _watch_list_table(companies):
         print(line)
     return ExitCode.CLEAN
+
+
+_EMPTY_WATCH_LIST = "the watch list is empty; add a company with `co-docs-watcher add PETR4`"
 
 
 #: The columns ``list`` prints, each with the value it reads off an entry.
@@ -428,23 +527,52 @@ def _list_row(cells: Sequence[str], widths: Sequence[int]) -> str:
 
 def _cmd_rm(config: Config, args: argparse.Namespace) -> ExitCode:
     watch_list = WatchList.load(config.watch_list_path)
-    matches = _watch_list_matches(watch_list.companies, args.query)
-    if not matches:
-        raise CompanyError(f"nothing in the watch list matches {args.query!r}")
-    if len(matches) > 1:
-        raise AmbiguousQueryError(
-            f"{args.query!r} matches {len(matches)} watched companies; "
-            "narrow it down with the CVM code",
-            candidates=[
-                f"{company.cvm_code}  {company.prefix}  {company.legal_name}"
-                for company in matches
-            ],
-        )
-    removed = watch_list.remove(matches[0].cvm_code)
+    try:
+        company = _which_to_remove(watch_list.companies, args.query)
+    except _Cancelled:
+        print("cancelled: nothing was removed")
+        return ExitCode.CLEAN
+    removed = watch_list.remove(company.cvm_code)
     watch_list.save()
     assert removed is not None
     print(f"removed: {removed.cvm_code}  {removed.legal_name}")
     return ExitCode.CLEAN
+
+
+def _which_to_remove(companies: Sequence[WatchedCompany], query: str) -> WatchedCompany:
+    """The one entry a query names, asking whenever the query leaves room for doubt.
+
+    An identifier settles it. Part of a name does not, even when it matches a single entry:
+    ``PETR`` is inside PETRORECÔNCAVO, and once Petrobras is gone from the list that is what
+    it finds. A company removed by mistake stops being monitored in silence.
+    """
+    if not companies:
+        raise CompanyError(_EMPTY_WATCH_LIST)
+    matches, by_name = _watch_list_matches(companies, query)
+    if not matches:
+        raise CompanyError(
+            f"nothing in the watch list matches {query!r} "
+            f"({len(companies)} watched; see `co-docs-watcher list`)"
+        )
+    if len(matches) > 1:
+        candidates = [_describe_entry(company) for company in matches]
+        if not _has_a_human():
+            raise AmbiguousQueryError(
+                f"{query!r} matches {len(matches)} watched companies; "
+                "narrow it down with the CVM code",
+                candidates=candidates,
+            )
+        heading = f"{query!r} matches {len(matches)} watched companies:"
+        return matches[_ask_number(heading, candidates)]
+    if by_name and _has_a_human():
+        print(f"{query!r} matches by name: {_describe_entry(matches[0])}")
+        if _ask("remove it? [y/N]: ").lower() not in ("y", "yes"):
+            raise _Cancelled
+    return matches[0]
+
+
+def _describe_entry(company: WatchedCompany) -> str:
+    return f"{company.cvm_code}  {company.prefix}  {company.legal_name}"
 
 
 def _cmd_run(config: Config, args: argparse.Namespace) -> ExitCode:
@@ -585,50 +713,55 @@ def _last_failure(manifest: Manifest, identity: tuple[int, int]) -> str:
 
 
 def _resolve_query(
-    config: Config, args: argparse.Namespace, *, choose: Chooser | None = None
+    config: Config, args: argparse.Namespace, *, choose: Chooser
 ) -> WatchedCompany:
-    """Resolve the query against the registry, honoring the flag the human typed it under."""
+    """Resolve the query against the registry, by the method the flag forces if there is one."""
     query, kinds = _typed_query(args)
-    entry = resolve(
+    return resolve(
         _registry(config),
         query,
         overrides=config.prefix_overrides,
         choose=choose if _has_a_human() else None,
+        kinds=kinds,
     )
-    if kinds is not None and entry.matched_by not in kinds:
-        raise CompanyError(
-            f"{query!r} did not match as typed: it was found by {entry.matched_by}, "
-            f"not by {' or '.join(str(kind) for kind in kinds)} "
-            f"({entry.cvm_code}  {entry.legal_name})"
-        )
-    return entry
 
 
 def _ask_which_company(query: str, result: SearchResult) -> RegistryRecord:
-    """Number the candidates and let the human settle it. Cancelling is one of the answers.
+    """Number the candidates and let the human settle it."""
+    candidates = result.matches
+    heading = f"{query!r} matches {len(candidates)} companies by {result.kind}:"
+    return candidates[_ask_number(heading, [describe(record) for record in candidates])]
+
+
+def _ask_number(heading: str, lines: Sequence[str]) -> int:
+    """The index of the line a human picks. Cancelling is one of the answers.
 
     Only reachable with a terminal on both ends, so it may read from stdin and loop until the
     answer is one of the offered numbers. A typo is re-asked rather than resolved generously:
-    the whole point of asking is that guessing here registers the wrong company.
+    the whole point of asking is that guessing here acts on the wrong company.
     """
-    candidates = result.matches
-    print(f"{query!r} matches {len(candidates)} companies by {result.kind}:\n")
-    width = len(str(len(candidates)))
-    for number, record in enumerate(candidates, start=1):
-        print(f"  {number:>{width}}  {describe(record)}")
+    print(f"{heading}\n")
+    width = len(str(len(lines)))
+    for number, line in enumerate(lines, start=1):
+        print(f"  {number:>{width}}  {line}")
     print()
 
     while True:
-        try:
-            answer = input(f"choose 1-{len(candidates)}, or Enter to cancel: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            raise _Cancelled from None
+        answer = _ask(f"choose 1-{len(lines)}, or Enter to cancel: ")
         if not answer:
             raise _Cancelled
-        if answer.isdigit() and 1 <= int(answer) <= len(candidates):
-            return candidates[int(answer) - 1]
+        if answer.isdigit() and 1 <= int(answer) <= len(lines):
+            return int(answer) - 1
         print(f"  {answer!r} is not one of the choices")
+
+
+def _ask(prompt: str) -> str:
+    """One answer from the terminal. Ctrl-D and Ctrl-C cancel."""
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        raise _Cancelled from None
 
 
 def _has_a_human() -> bool:
@@ -647,7 +780,7 @@ def _has_a_human() -> bool:
 
 def _typed_query(args: argparse.Namespace) -> tuple[str, tuple[MatchKind, ...] | None]:
     for attribute, kinds in _QUERY_FLAGS:
-        value = getattr(args, attribute)
+        value = getattr(args, attribute, None)
         if value:
             return value, kinds
     return args.query, None
@@ -661,19 +794,32 @@ def _registry(config: Config) -> Registry:
 
 def _watch_list_matches(
     companies: Sequence[WatchedCompany], query: str
-) -> list[WatchedCompany]:
-    """Match a query against what is *watched* — prefix, CVM code, or legal-name substring.
+) -> tuple[tuple[WatchedCompany, ...], bool]:
+    """What a query names among the *watched* entries, and whether only by part of a name.
 
     ``rm`` and ``list`` resolve against the watch list rather than the registry: what is being
-    named is an entry this archive already has, and the registry may not even be cached.
+    named is an entry this archive already has, and the registry may not even be cached. As in
+    the registry's chain, an identifier outranks a name: prefix, CVM code, the root of a
+    ticker, and only then a substring of the legal name.
     """
-    code = normalize_cvm_code(query)
-    key = normalize_key(query)
     prefix = query.strip().upper()
-    return [
-        company
-        for company in companies
-        if company.prefix.upper() == prefix
-        or (code and company.cvm_code == code)
-        or (key and key in normalize_key(company.legal_name))
-    ]
+    code = normalize_cvm_code(prefix) if CVM_CODE_RULE.match(prefix) else None
+    root = ticker_root(prefix)
+    identifiers: tuple[Callable[[WatchedCompany], bool], ...] = (
+        lambda company: company.prefix.upper() == prefix,
+        lambda company: company.cvm_code == code,
+        # Only a prefix that stands for a ticker can be reached through one.
+        lambda company: (
+            company.prefix.upper() == root
+            and company.prefix_source in (PrefixSource.TICKER, PrefixSource.OVERRIDE)
+        ),
+    )
+    for names in identifiers:
+        matches = tuple(company for company in companies if names(company))
+        if matches:
+            return matches, False
+    key = normalize_key(query)
+    return (
+        tuple(c for c in companies if key and key in normalize_key(c.legal_name)),
+        True,
+    )

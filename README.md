@@ -41,7 +41,7 @@ cp config.example.toml config.toml
 
 ```bash
 co-docs-watcher doctor            # config, roots, timezone, windows, source
-co-docs-watcher add --ticker PETR
+co-docs-watcher add PETR4         # or a CNPJ, a CVM code, part of a name
 co-docs-watcher run               # one full pass over the discovery window
 co-docs-watcher run --monitor     # the frequent profile: a narrower window
 co-docs-watcher status            # what is on disk, and what is still owed
@@ -76,6 +76,7 @@ Inside, [supercronic](https://github.com/aptible/supercronic) runs a crontab ren
 | File | Contents |
 |---|---|
 | [USAGE.md](USAGE.md) | every subcommand, every configuration key, the deployment in full |
+| [CHANGELOG.md](CHANGELOG.md) | what changed in each release, and how to upgrade |
 | [CLAUDE.md](CLAUDE.md) | scope, conventions, architecture, invariants |
 | [docs/fonte-rad.md](docs/fonte-rad.md) | the observed contract of the RAD/ENETWeb source (pt-BR) |
 

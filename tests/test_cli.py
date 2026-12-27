@@ -220,9 +220,169 @@ def test_an_interrupted_choice_adds_nothing(
     assert "cancelled" in capsys.readouterr().out
 
 
-def test_a_typed_flag_refuses_a_match_by_another_stage(config_file: Path) -> None:
+def test_a_typed_flag_refuses_a_match_by_another_stage(
+    config_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     # 009512 is findable — but by CVM code, not by the ticker the flag promised.
     assert cli.main(["--config", str(config_file), "add", "--ticker", "009512"]) == 1
+    error = capsys.readouterr().err
+    assert "by ticker" in error
+    assert "without the flag it matches by cvm_code: 009512" in error
+
+
+def test_the_name_flag_searches_names_even_when_the_text_is_a_ticker_root(
+    config_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["--config", str(config_file), "resolve", "--name", "vale"]) == 0
+    out = capsys.readouterr().out
+    assert "cvm_code: 004170" in out and "matched_by: legal_name" in out
+
+
+def test_resolve_offers_the_same_choice_as_add(
+    config_file: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "_has_a_human", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "1")
+    assert cli.main(["--config", str(config_file), "resolve", "--name", "S.A."]) == 0
+    assert "matched_by: legal_name" in capsys.readouterr().out
+    assert not (config_file.parent / "data" / "companies.yaml").exists()
+
+
+def test_a_query_error_is_plain_text_and_not_a_log_record(
+    config_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _watch(config_file)
+    assert cli.main(["--config", str(config_file), "rm", "zzz"]) == 1
+    assert capsys.readouterr().err == (
+        "error: nothing in the watch list matches 'zzz' "
+        "(2 watched; see `co-docs-watcher list`)\n"
+    )
+    log = config_file.parent / "logs" / "co-docs-watcher.log"
+    assert "zzz" not in log.read_text(encoding="utf-8")
+
+
+def test_no_command_prints_the_help_and_exits_2(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main([]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Everyday:" in captured.err and "Setup and maintenance:" in captured.err
+
+
+def test_the_help_lists_every_command_exactly_once() -> None:
+    parser = cli.build_parser()
+    registered = {sub.prog.split()[-1] for sub in _subparsers(parser)}
+    listed = [name for _, commands in cli._COMMAND_GROUPS for name, _ in commands]
+    assert sorted(listed) == sorted(registered)
+
+
+@pytest.mark.parametrize("command", ["add", "resolve", "list", "rm"])
+def test_an_unquoted_name_is_told_to_use_quotes(
+    command: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        cli.main([command, "banco", "do", "brasil"])
+    assert stopped.value.code == 2
+    assert f'{command} "banco do brasil"' in capsys.readouterr().err
+
+
+def test_an_unknown_flag_is_still_an_unrecognized_argument(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for argv in (["add", "PETR", "--nope"], ["run", "extra"]):
+        with pytest.raises(SystemExit) as stopped:
+            cli.main(argv)
+        assert stopped.value.code == 2
+        assert "unrecognized arguments" in capsys.readouterr().err
+
+
+# --- What `rm` and `list` take a query to mean. ---
+
+TWO_PETROS = """\
+companies:
+  - cvm_code: '009512'
+    prefix: PETR
+    prefix_source: ticker
+    matched_by: ticker
+    legal_name: PETROLEO BRASILEIRO S.A. PETROBRAS
+  - cvm_code: '025780'
+    prefix: RECV
+    prefix_source: ticker
+    matched_by: ticker
+    legal_name: PETRORECÔNCAVO S.A.
+"""
+
+
+def _watch(config_file: Path) -> Path:
+    path = config_file.parent / "data" / "companies.yaml"
+    path.write_text(TWO_PETROS, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("query", ["PETR", "petr4", "009512", "9512", "00951-2"])
+def test_an_identifier_outranks_part_of_a_name(
+    query: str, config_file: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PETR is inside PETRORECÔNCAVO too, and an identifier removes without a question."""
+    path = _watch(config_file)
+    monkeypatch.setattr(cli, "_has_a_human", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("asked"))
+
+    assert cli.main(["--config", str(config_file), "list", query]) == 0
+    listed = capsys.readouterr().out
+    assert "009512" in listed and "025780" not in listed
+
+    assert cli.main(["--config", str(config_file), "rm", query]) == 0
+    left = path.read_text(encoding="utf-8")
+    assert "009512" not in left and "025780" in left
+
+
+def test_a_ticker_never_reads_as_a_cvm_code(
+    config_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The digits of XPTO9512 are Petrobras's code, and the query names no such thing."""
+    _watch(config_file)
+    assert cli.main(["--config", str(config_file), "list", "XPTO9512"]) == 0
+    assert "nothing in the watch list matches" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("answer", "removed"), [("y", True), ("", False), ("n", False)])
+def test_rm_confirms_a_match_by_name(
+    answer: str, removed: bool, config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _watch(config_file)
+    monkeypatch.setattr(cli, "_has_a_human", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": answer)
+    assert cli.main(["--config", str(config_file), "rm", "reconcavo"]) == 0
+    assert ("025780" not in path.read_text(encoding="utf-8")) is removed
+
+
+def test_rm_by_name_asks_nothing_without_a_terminal(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _watch(config_file)
+    monkeypatch.setattr(cli, "_has_a_human", lambda: False)
+    assert cli.main(["--config", str(config_file), "rm", "reconcavo"]) == 0
+    assert "025780" not in path.read_text(encoding="utf-8")
+
+
+def test_an_ambiguous_rm_offers_a_choice_and_refuses_without_a_terminal(
+    config_file: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _watch(config_file)
+    monkeypatch.setattr(cli, "_has_a_human", lambda: False)
+    assert cli.main(["--config", str(config_file), "rm", "petro"]) == 1
+    assert "025780" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli, "_has_a_human", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    assert cli.main(["--config", str(config_file), "rm", "petro"]) == 0
+    assert path.read_text(encoding="utf-8") == TWO_PETROS
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": "2")
+    assert cli.main(["--config", str(config_file), "rm", "petro"]) == 0
+    left = path.read_text(encoding="utf-8")
+    assert "009512" in left and "025780" not in left
 
 
 # --- The watch-list round trip, in-process. ---

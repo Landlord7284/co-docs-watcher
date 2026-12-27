@@ -20,10 +20,10 @@ its CVM code names now, and only the fields the registry answers for move.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 
 from co_docs_watcher.cvm.registry import Registry, RegistryRecord
-from co_docs_watcher.cvm.search import SearchResult, search
+from co_docs_watcher.cvm.search import MatchKind, SearchResult, search
 from co_docs_watcher.cvm.ticker import company_prefix
 from co_docs_watcher.errors import AmbiguousQueryError, CompanyError
 from co_docs_watcher.scope.models import WatchedCompany
@@ -46,14 +46,15 @@ def resolve(
     *,
     overrides: Mapping[str, str] | None = None,
     choose: Chooser | None = None,
+    kinds: Collection[MatchKind] | None = None,
 ) -> WatchedCompany:
-    """Resolve a query into the entry that would be written to the watch list."""
-    result = search(registry, query)
+    """Resolve a query into the entry that would be written to the watch list.
+
+    ``kinds`` forces the search to the stages named instead of walking the whole chain.
+    """
+    result = search(registry, query, kinds=kinds)
     if not result:
-        raise CompanyError(
-            f"no company in the registry matches {query!r}; try a ticker, a CNPJ, a CVM code, "
-            "or part of the legal name"
-        )
+        raise CompanyError(_nothing_found(registry, query, kinds))
     record = result.only
     if record is None:
         if choose is None:
@@ -71,6 +72,24 @@ def resolve(
         legal_name=record.legal_name,
         matched_by=result.kind,
     )
+
+
+def _nothing_found(
+    registry: Registry, query: str, kinds: Collection[MatchKind] | None
+) -> str:
+    """The refusal, naming what the unrestricted search finds when a forced one does not."""
+    if kinds is None:
+        return (
+            f"no company in the registry matches {query!r}; try a ticker, a CNPJ, a CVM code, "
+            "or part of the legal name"
+        )
+    message = f"no company matches {query!r} by {' or '.join(kinds)}"
+    elsewhere = search(registry, query)
+    if elsewhere:
+        message += f"; without the flag it matches by {elsewhere.kind}"
+        if elsewhere.only is not None:
+            message += f": {describe(elsewhere.only)}"
+    return message
 
 
 def settle(

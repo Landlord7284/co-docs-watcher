@@ -13,7 +13,7 @@ a person remembers is very often the one the company dropped.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -61,9 +61,17 @@ class SearchResult:
         return self.matches[0] if len(self.matches) == 1 else None
 
 
-def search(registry: Registry, query: str) -> SearchResult:
-    """Walk the chain and return the first stage that matched anything."""
+def search(
+    registry: Registry, query: str, *, kinds: Collection[MatchKind] | None = None
+) -> SearchResult:
+    """Walk the chain and return the first stage that matched anything.
+
+    ``kinds`` restricts the walk to the stages named. The other stages are not consulted at
+    all, so a name that is also a ticker root can still be searched as a name.
+    """
     for kind, stage in _CHAIN:
+        if kinds is not None and kind not in kinds:
+            continue
         matches = stage(registry, query)
         if matches:
             return SearchResult(kind, matches)
