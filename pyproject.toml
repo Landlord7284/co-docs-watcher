@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "co-docs-watcher"
-version = "0.1.0"
+version = "0.2.0"
 description = "Reading queue for documents published on RAD/CVM by a watch list of companies"
 requires-python = ">=3.12"
 license = "MIT"
